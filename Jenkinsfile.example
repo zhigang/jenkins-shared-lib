@@ -1,0 +1,107 @@
+// Jenkinsfile 示例 - 使用项目共享库
+@Library('jenkins-shared-lib')
+
+// 导入验证工具类
+import com.example.ValidationUtils
+
+pipeline {
+    agent any
+
+    environment {
+        APP_NAME = 'my-java-app'
+        DOCKER_REGISTRY = 'docker-registry.example.com'
+        VERSION = "1.0.${BUILD_NUMBER}"
+        DOCKER_CREDENTIALS = 'docker-registry-credentials'
+        DOCKER_HOST = 'tcp://192.168.1.200:2375'
+    }
+
+    stages {
+        stage('验证配置') {
+            steps {
+                script {
+                    // 验证版本号格式
+                    if (!ValidationUtils.isValidSemanticVersion(env.VERSION)) {
+                        error "版本号格式无效: ${env.VERSION}"
+                    }
+
+                    // 验证Docker镜像名称格式
+                    def targetImage = "${env.DOCKER_REGISTRY}/${env.APP_NAME}"
+                    if (!ValidationUtils.isValidDockerImageName(targetImage)) {
+                        error "Docker镜像名称格式无效: ${targetImage}"
+                    }
+                }
+            }
+        }
+
+        stage('提交信息验证') {
+            when { changeRequest() }
+            steps {
+                script {
+                    def commitMsg = sh(script: 'git log -1 --pretty=%B', returnStdout: true).trim()
+                    if (!ValidationUtils.isValidCommitMessage(commitMsg)) {
+                        error "提交信息不符合规范: ${commitMsg}\n" +
+                              "必须以 'feat:', 'fix:', 'docs:' 等开头"
+                    }
+                }
+            }
+        }
+
+        stage('准备Docker构建') {
+            steps {
+                script {
+                    // 使用 fileReplaceAll 处理 Dockerfile 模板
+                    def templatePath = 'resources/docker/Dockerfile.template'
+                    // 替换版本号和应用名称
+                    fileReplaceAll(templatePath, '\\$\\{APP_VERSION\\}', env.VERSION)
+                    fileReplaceAll(templatePath, '\\$\\{APP_NAME\\}', env.APP_NAME)
+
+                    // 将处理后的模板复制为 Dockerfile
+                    sh "cp ${templatePath} Dockerfile"
+                }
+            }
+        }
+
+        stage('构建和推送镜像') {
+            steps {
+                script {
+                    // 使用 pushDockerImage 函数构建和推送镜像
+                    pushDockerImage([
+                        baseImage: env.APP_NAME,
+                        targetImage: "${env.DOCKER_REGISTRY}/${env.APP_NAME}",
+                        imageVerion: env.VERSION,
+                        dockerArgs: "-H ${env.DOCKER_HOST}",
+                        credentialsID: env.DOCKER_CREDENTIALS,
+                        pushLatest: true
+                    ])
+                }
+            }
+        }
+    }
+
+    post {
+        success {
+            script {
+                echo """
+                =========== 构建成功 ===========
+                应用名称: ${env.APP_NAME}
+                版本: ${env.VERSION}
+                镜像: ${env.DOCKER_REGISTRY}/${env.APP_NAME}:${env.VERSION}
+                ==============================
+                """
+            }
+        }
+        failure {
+            script {
+                echo """
+                =========== 构建失败 ===========
+                失败阶段: ${currentBuild.result}
+                错误信息: ${currentBuild.description ?: '未知错误'}
+                ==============================
+                """
+            }
+        }
+        always {
+            cleanWs() // 清理工作区
+        }
+    }
+}
